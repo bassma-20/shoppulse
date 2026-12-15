@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/staging/*
+data/quarantine/*
+data/stream/*
+data/logs/*
+!data/**/.gitkeep
+.pytest_cache/
+shopflow.db

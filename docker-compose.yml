@@ -1,0 +1,39 @@
+# docker compose up -d                    -> PostgreSQL seul (port 5433)
+# docker compose --profile app up -d --build -> + API simulee + planificateur ShopFlow
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: shoppulse-postgres
+    environment:
+      POSTGRES_USER: shoppulse
+      POSTGRES_PASSWORD: shoppulse
+      POSTGRES_DB: shoppulse_dw
+    ports: ["5433:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shoppulse"]
+      interval: 5s
+      retries: 10
+
+  api:
+    build: .
+    container_name: shoppulse-api
+    profiles: ["app"]
+    ports: ["8000:8000"]
+
+  scheduler:
+    build: .
+    container_name: shoppulse-scheduler
+    profiles: ["app"]
+    command: python -m shopflow scheduler
+    depends_on:
+      postgres: {condition: service_healthy}
+      api: {condition: service_started}
+    environment:
+      WAREHOUSE_DB_URL: postgresql+psycopg2://shoppulse:shoppulse@postgres:5432/shoppulse_dw
+      SOURCE_DB_URL: postgresql+psycopg2://shoppulse:shoppulse@postgres:5432/shoppulse_source
+      API_BASE_URL: http://api:8000
+    volumes: ["./data:/app/data"]
+
+volumes:
+  pgdata:

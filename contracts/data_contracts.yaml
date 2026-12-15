@@ -1,0 +1,165 @@
+# =====================================================================
+# Contrats de donnees ShopPulse (Olist) - version 1.0
+# Chaque dataset declare : fichier source, cle primaire, colonnes (type, nullabilite,
+# valeurs autorisees, bornes). Les lignes non conformes sont mises en quarantaine
+# (data/quarantine/...), et la tache echoue si trop de lignes sont rejetees.
+# Si vos fichiers ont un autre nom : modifiez uniquement la cle "file".
+# =====================================================================
+version: "1.0"
+max_reject_ratio: 0.30
+
+datasets:
+  orders:
+    file: olist_orders_dataset.csv
+    primary_key: [order_id]
+    columns:
+      order_id: {type: string, nullable: false}
+      customer_id: {type: string, nullable: false}
+      order_status:
+        type: string
+        nullable: false
+        allowed: [delivered, shipped, canceled, unavailable, invoiced, processing, created, approved]
+      order_purchase_timestamp: {type: datetime, nullable: false}
+      order_approved_at: {type: datetime, nullable: true}
+      order_delivered_carrier_date: {type: datetime, nullable: true}
+      order_delivered_customer_date: {type: datetime, nullable: true}
+      order_estimated_delivery_date: {type: datetime, nullable: true}
+
+  customers:
+    file: olist_customers_dataset.csv
+    primary_key: [customer_id]
+    columns:
+      customer_id: {type: string, nullable: false}
+      customer_unique_id: {type: string, nullable: false}
+      customer_zip_code_prefix: {type: string, nullable: true}
+      customer_city: {type: string, nullable: true}
+      customer_state: {type: string, nullable: true}
+
+  geolocation:
+    file: olist_geolocation_dataset.csv
+    primary_key: []          # beaucoup de doublons par prefixe postal : agrege dans l'ETL
+    columns:
+      geolocation_zip_code_prefix: {type: string, nullable: false}
+      geolocation_lat: {type: float, nullable: false, min: -90, max: 90}
+      geolocation_lng: {type: float, nullable: false, min: -180, max: 180}
+      geolocation_city: {type: string, nullable: true}
+      geolocation_state: {type: string, nullable: true}
+
+  order_items:
+    file: olist_order_items_dataset.csv
+    primary_key: [order_id, order_item_id]
+    columns:
+      order_id: {type: string, nullable: false}
+      order_item_id: {type: int, nullable: false, min: 1}
+      product_id: {type: string, nullable: false}
+      seller_id: {type: string, nullable: false}
+      shipping_limit_date: {type: datetime, nullable: false}
+      price: {type: float, nullable: false, min: 0}
+      freight_value: {type: float, nullable: false, min: 0}
+
+  reviews:
+    file: olist_order_reviews_dataset.csv
+    primary_key: [review_id, order_id]
+    columns:
+      review_id: {type: string, nullable: false}
+      order_id: {type: string, nullable: false}
+      review_score: {type: int, nullable: false, min: 1, max: 5}
+      review_comment_title: {type: string, nullable: true}
+      review_comment_message: {type: string, nullable: true}
+      review_creation_date: {type: datetime, nullable: true}
+      review_answer_timestamp: {type: datetime, nullable: true}
+
+  products:
+    file: olist_products_dataset.csv
+    primary_key: [product_id]
+    columns:
+      product_id: {type: string, nullable: false}
+      product_category_name: {type: string, nullable: true}
+      product_name_lenght: {type: float, nullable: true}        # (sic) faute d'orthographe du dataset Olist
+      product_description_lenght: {type: float, nullable: true} # (sic)
+      product_photos_qty: {type: int, nullable: true, min: 0}
+      product_weight_g: {type: float, nullable: true, min: 0}
+      product_length_cm: {type: float, nullable: true, min: 0}
+      product_height_cm: {type: float, nullable: true, min: 0}
+      product_width_cm: {type: float, nullable: true, min: 0}
+
+  sellers:
+    file: olist_sellers_dataset.csv
+    primary_key: [seller_id]
+    columns:
+      seller_id: {type: string, nullable: false}
+      seller_zip_code_prefix: {type: string, nullable: true}
+      seller_city: {type: string, nullable: true}
+      seller_state: {type: string, nullable: true}
+
+  translation:
+    file: product_category_name_translation.csv
+    primary_key: [product_category_name]
+    columns:
+      product_category_name: {type: string, nullable: false}
+      product_category_name_english: {type: string, nullable: false}
+
+  # ---- Source "fichier plat" (largeur fixe) : voir flat_files plus bas
+  payments:
+    file: flat/payments_flat.txt
+    source: flat
+    primary_key: [order_id, payment_sequential]
+    columns:
+      order_id: {type: string, nullable: false}
+      payment_sequential: {type: int, nullable: false, min: 1}
+      payment_type:
+        type: string
+        nullable: false
+        allowed: [credit_card, boleto, voucher, debit_card, not_defined]
+      payment_installments: {type: int, nullable: true, min: 0}
+      payment_value: {type: float, nullable: false, min: 0}
+
+  # ---- Source API REST (pas de fichier)
+  fx_rates:
+    source: api
+    primary_key: [rate_date, base, quote]
+    columns:
+      rate_date: {type: datetime, nullable: false}
+      base: {type: string, nullable: false}
+      quote: {type: string, nullable: false}
+      rate: {type: float, nullable: false, min: 0}
+
+  # ---- Source base SQL (pas de fichier)
+  inventory:
+    source: sql
+    primary_key: [product_id, warehouse]
+    columns:
+      product_id: {type: string, nullable: false}
+      warehouse: {type: string, nullable: false}
+      stock_qty: {type: int, nullable: false, min: 0}
+      reorder_level: {type: int, nullable: false, min: 0}
+      unit_cost: {type: float, nullable: false, min: 0}
+      last_updated: {type: datetime, nullable: false}
+
+  # ---- Evenements du streaming simule
+  order_events:
+    source: stream
+    primary_key: [event_id]
+    columns:
+      event_id: {type: string, nullable: false}
+      seq: {type: int, nullable: false, min: 1}
+      event_type:
+        type: string
+        nullable: false
+        allowed: [order_created, order_approved, order_shipped, order_delivered]
+      order_id: {type: string, nullable: false}
+      customer_id: {type: string, nullable: true}
+      event_time: {type: datetime, nullable: false}
+      order_status: {type: string, nullable: true}
+      payment_value: {type: float, nullable: true, min: 0}
+
+# Disposition du fichier plat a largeur fixe (positions 0-based, fin exclue)
+flat_files:
+  payments:
+    encoding: utf-8
+    fields:
+      - {name: order_id,             start: 0,  end: 32}
+      - {name: payment_sequential,   start: 32, end: 35}
+      - {name: payment_type,         start: 35, end: 50}
+      - {name: payment_installments, start: 50, end: 53}
+      - {name: payment_value,        start: 53, end: 65}
