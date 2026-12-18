@@ -1,10 +1,16 @@
+
 """Moteur d'execution : ordonnancement par dependances, parallelisme, Retry, Timeout, reprise, idempotence."""
 from __future__ import annotations
 
-import contextvars
+import importlib
+import multiprocessing
 import queue
+import sys
 import threading
 import time
+import traceback
+
+import cloudpickle
 
 from .dag import DAG, FlowContext, TaskDef
 from .errors import NonRetryableError, TaskTimeout
@@ -15,27 +21,153 @@ log = get_logger("shopflow.engine")
 TERMINAL = ("success", "failed", "upstream_failed")
 
 
+def _capture_settings():
+    """Capture les valeurs de configuration modifiees dans le processus parent."""
+    overrides = {}
+
+    for module_name, module in tuple(sys.modules.items()):
+        if module is None or not module_name.endswith(".settings"):
+            continue
+
+        values = {
+            name: value
+            for name, value in vars(module).items()
+            if name.isupper()
+        }
+
+        if values:
+            overrides[module_name] = values
+
+    return overrides
+
+
+def _apply_settings(overrides):
+    """Applique les configurations du parent dans le processus enfant."""
+    for module_name, values in overrides.items():
+        module = importlib.import_module(module_name)
+
+        for name, value in values.items():
+            setattr(module, name, value)
+
+
+def _process_task(payload: bytes, connection) -> None:
+    """Point d'entree du processus enfant : execute une tache serialisee."""
+    try:
+        fn, args, settings_overrides = cloudpickle.loads(payload)
+
+        # Synchroniser la configuration avant l'execution de la tache.
+        _apply_settings(settings_overrides)
+
+        result = fn(*args)
+
+        try:
+            response = cloudpickle.dumps(("success", result))
+        except Exception:
+            response = cloudpickle.dumps(("success", str(result)))
+
+        connection.send_bytes(response)
+
+    except BaseException as exc:
+        response = cloudpickle.dumps((
+            "error",
+            type(exc).__module__,
+            type(exc).__name__,
+            str(exc),
+            traceback.format_exc(),
+        ))
+
+        try:
+            connection.send_bytes(response)
+        except (BrokenPipeError, OSError):
+            pass
+
+    finally:
+        connection.close()
+
+
 def run_with_timeout(fn, seconds, *args):
-    """Execute fn dans un thread daemon ; leve TaskTimeout apres `seconds` (le thread n'est pas tue : limite Python)."""
+    """Execute une tache dans un processus isole et l'arrete au timeout."""
     if not seconds:
         return fn(*args)
-    box: dict = {}
-    ctx = contextvars.copy_context()
 
-    def target():
+    try:
+        settings_overrides = _capture_settings()
+        payload = cloudpickle.dumps((fn, args, settings_overrides))
+
+    except Exception as exc:
+        raise RuntimeError(
+            f"Impossible de preparer la tache pour le processus : {exc}"
+        ) from exc
+
+    ctx = multiprocessing.get_context("spawn")
+    receive_conn, send_conn = ctx.Pipe(duplex=False)
+
+    process = ctx.Process(
+        target=_process_task,
+        args=(payload, send_conn),
+        daemon=True,
+    )
+
+    try:
+        process.start()
+        send_conn.close()
+
+        if not receive_conn.poll(seconds):
+            if process.is_alive():
+                process.terminate()
+
+            process.join(timeout=2)
+
+            if process.is_alive():
+                process.kill()
+                process.join()
+
+            raise TaskTimeout(f"timeout apres {seconds:g}s")
+
         try:
-            box["r"] = ctx.run(fn, *args)
-        except BaseException as exc:  # noqa: BLE001
-            box["e"] = exc
+            response = cloudpickle.loads(receive_conn.recv_bytes())
 
-    t = threading.Thread(target=target, daemon=True)
-    t.start()
-    t.join(seconds)
-    if t.is_alive():
-        raise TaskTimeout(f"timeout apres {seconds:g}s")
-    if "e" in box:
-        raise box["e"]
-    return box.get("r")
+        except (EOFError, OSError) as exc:
+            process.join(timeout=1)
+            raise RuntimeError(
+                "Le processus de la tache s'est termine sans resultat."
+            ) from exc
+
+        process.join(timeout=2)
+
+        status = response[0]
+
+        if status == "success":
+            return response[1]
+
+        _, module_name, error_name, message, child_traceback = response
+
+        if (
+            module_name == NonRetryableError.__module__
+            and error_name == "NonRetryableError"
+        ):
+            raise NonRetryableError(message)
+
+        raise RuntimeError(
+            f"{error_name}: {message}\n{child_traceback}"
+        )
+
+    finally:
+        receive_conn.close()
+
+        try:
+            send_conn.close()
+        except OSError:
+            pass
+
+        if process.pid is not None and process.is_alive():
+            process.terminate()
+            process.join(timeout=2)
+
+            if process.is_alive():
+                process.kill()
+                process.join()
+
 
 
 class Engine:

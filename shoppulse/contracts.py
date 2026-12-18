@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -150,29 +152,67 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _staging_hmac_key() -> bytes:
+    """Charge une cle HMAC depuis l'environnement, jamais depuis le dossier staging."""
+    value = os.getenv("SHOPPULSE_STAGING_HMAC_KEY")
+    if not value:
+        raise ContractViolation("Cle HMAC absente : definir SHOPPULSE_STAGING_HMAC_KEY dans .env ou l'environnement")
+    key = value.encode("utf-8")
+    if len(key) < 32:
+        raise ContractViolation("Cle HMAC trop courte : utiliser au moins 32 octets aleatoires")
+    return key
+
+
+def _manifest_signature(manifest: dict, key: bytes) -> str:
+    """Signe une representation JSON canonique de tous les champs sauf la signature."""
+    payload = {k: v for k, v in manifest.items() if k != "hmac_sha256"}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
 def write_manifest(staging_dir: Path, dataset: str, *, producer: str, run_key: str, rows: int,
                    columns: list[str], rejected: int = 0, extra: dict | None = None) -> dict:
-    """Le producteur publie un manifeste : c'est son engagement vis-a-vis des taches suivantes."""
+    """Ecrit un manifeste signe par HMAC-SHA256."""
     manifest = {
         "dataset": dataset, "producer": producer, "run_key": run_key, "schema_version": contract_version(),
         "rows": int(rows), "rejected": int(rejected), "columns": columns,
         "sha256": sha256_file(staging_dir / f"{dataset}.csv"), "created_at": now_iso(), "extra": extra or {},
     }
-    (staging_dir / f"{dataset}.manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest["hmac_sha256"] = _manifest_signature(manifest, _staging_hmac_key())
+    manifest_path = staging_dir / f"{dataset}.manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     return manifest
 
 
 def verify_manifest(staging_dir: Path, dataset: str) -> dict:
-    """Le consommateur verifie le contrat AVANT de lire : fichiers presents, empreinte, schema, version."""
+    """Verifie l'authenticite HMAC puis l'integrite du CSV et le contrat de schema."""
     data, mf = staging_dir / f"{dataset}.csv", staging_dir / f"{dataset}.manifest.json"
     if not data.exists() or not mf.exists():
         raise ContractViolation(f"[{dataset}] contrat de tache non respecte : staging absent ({staging_dir})")
-    manifest = json.loads(mf.read_text(encoding="utf-8"))
-    if sha256_file(data) != manifest["sha256"]:
+    try:
+        manifest = json.loads(mf.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ContractViolation(f"[{dataset}] manifeste illisible ou invalide") from exc
+    if not isinstance(manifest, dict):
+        raise ContractViolation(f"[{dataset}] manifeste invalide : objet JSON attendu")
+
+    signature = manifest.get("hmac_sha256")
+    if not isinstance(signature, str):
+        raise ContractViolation(f"[{dataset}] manifeste non authentifie : signature HMAC absente")
+    expected = _manifest_signature(manifest, _staging_hmac_key())
+    if not hmac.compare_digest(signature, expected):
+        raise ContractViolation(f"[{dataset}] signature HMAC invalide : manifeste modifie ou falsifie")
+
+    if sha256_file(data) != manifest.get("sha256"):
         raise ContractViolation(f"[{dataset}] empreinte SHA-256 differente : fichier modifie/corrompu apres production")
-    if manifest["schema_version"] != contract_version():
-        raise ContractViolation(f"[{dataset}] version de schema {manifest['schema_version']} != {contract_version()}")
-    missing = [c for c in contract_columns(dataset) if c not in manifest["columns"]]
+    if manifest.get("schema_version") != contract_version():
+        raise ContractViolation(f"[{dataset}] version de schema {manifest.get('schema_version')} != {contract_version()}")
+    columns = manifest.get("columns")
+    if not isinstance(columns, list):
+        raise ContractViolation(f"[{dataset}] liste des colonnes absente ou invalide dans le manifeste")
+    missing = [c for c in contract_columns(dataset) if c not in columns]
     if missing:
         raise ContractViolation(f"[{dataset}] colonnes manquantes dans le manifeste : {missing}")
     return manifest

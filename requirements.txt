@@ -7,3 +7,4 @@ Flask>=3.0
 PyYAML>=6.0
 python-dotenv>=1.0
 streamlit>=1.50
+cloudpickle>=3.0,<4
