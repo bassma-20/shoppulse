@@ -1,16 +1,10 @@
-
 """Moteur d'execution : ordonnancement par dependances, parallelisme, Retry, Timeout, reprise, idempotence."""
 from __future__ import annotations
 
-import importlib
-import multiprocessing
+import contextvars
 import queue
-import sys
 import threading
 import time
-import traceback
-
-import cloudpickle
 
 from .dag import DAG, FlowContext, TaskDef
 from .errors import NonRetryableError, TaskTimeout
@@ -20,154 +14,66 @@ from .store import StateStore, get_store, now
 log = get_logger("shopflow.engine")
 TERMINAL = ("success", "failed", "upstream_failed")
 
+def redact_sensitive_data(data):
+    """
+    Masque les valeurs des parametres sensibles
+    avant leur enregistrement dans les logs.
+    """
 
-def _capture_settings():
-    """Capture les valeurs de configuration modifiees dans le processus parent."""
-    overrides = {}
+    sensitive_words = (
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+        "credential"
+    )
 
-    for module_name, module in tuple(sys.modules.items()):
-        if module is None or not module_name.endswith(".settings"):
-            continue
+    if isinstance(data, dict):
+        safe_data = {}
 
-        values = {
-            name: value
-            for name, value in vars(module).items()
-            if name.isupper()
-        }
+        for key, value in data.items():
+            key_text = str(key).lower()
 
-        if values:
-            overrides[module_name] = values
+            if any(word in key_text for word in sensitive_words):
+                safe_data[key] = "***MASKED***"
+            else:
+                safe_data[key] = redact_sensitive_data(value)
 
-    return overrides
+        return safe_data
 
+    if isinstance(data, list):
+        return [redact_sensitive_data(item) for item in data]
 
-def _apply_settings(overrides):
-    """Applique les configurations du parent dans le processus enfant."""
-    for module_name, values in overrides.items():
-        module = importlib.import_module(module_name)
+    if isinstance(data, tuple):
+        return tuple(redact_sensitive_data(item) for item in data)
 
-        for name, value in values.items():
-            setattr(module, name, value)
-
-
-def _process_task(payload: bytes, connection) -> None:
-    """Point d'entree du processus enfant : execute une tache serialisee."""
-    try:
-        fn, args, settings_overrides = cloudpickle.loads(payload)
-
-        # Synchroniser la configuration avant l'execution de la tache.
-        _apply_settings(settings_overrides)
-
-        result = fn(*args)
-
-        try:
-            response = cloudpickle.dumps(("success", result))
-        except Exception:
-            response = cloudpickle.dumps(("success", str(result)))
-
-        connection.send_bytes(response)
-
-    except BaseException as exc:
-        response = cloudpickle.dumps((
-            "error",
-            type(exc).__module__,
-            type(exc).__name__,
-            str(exc),
-            traceback.format_exc(),
-        ))
-
-        try:
-            connection.send_bytes(response)
-        except (BrokenPipeError, OSError):
-            pass
-
-    finally:
-        connection.close()
+    return data
 
 
 def run_with_timeout(fn, seconds, *args):
-    """Execute une tache dans un processus isole et l'arrete au timeout."""
+    """Execute fn dans un thread daemon ; leve TaskTimeout apres `seconds` (le thread n'est pas tue : limite Python)."""
     if not seconds:
         return fn(*args)
+    box: dict = {}
+    ctx = contextvars.copy_context()
 
-    try:
-        settings_overrides = _capture_settings()
-        payload = cloudpickle.dumps((fn, args, settings_overrides))
-
-    except Exception as exc:
-        raise RuntimeError(
-            f"Impossible de preparer la tache pour le processus : {exc}"
-        ) from exc
-
-    ctx = multiprocessing.get_context("spawn")
-    receive_conn, send_conn = ctx.Pipe(duplex=False)
-
-    process = ctx.Process(
-        target=_process_task,
-        args=(payload, send_conn),
-        daemon=True,
-    )
-
-    try:
-        process.start()
-        send_conn.close()
-
-        if not receive_conn.poll(seconds):
-            if process.is_alive():
-                process.terminate()
-
-            process.join(timeout=2)
-
-            if process.is_alive():
-                process.kill()
-                process.join()
-
-            raise TaskTimeout(f"timeout apres {seconds:g}s")
-
+    def target():
         try:
-            response = cloudpickle.loads(receive_conn.recv_bytes())
+            box["r"] = ctx.run(fn, *args)
+        except BaseException as exc:  # noqa: BLE001
+            box["e"] = exc
 
-        except (EOFError, OSError) as exc:
-            process.join(timeout=1)
-            raise RuntimeError(
-                "Le processus de la tache s'est termine sans resultat."
-            ) from exc
-
-        process.join(timeout=2)
-
-        status = response[0]
-
-        if status == "success":
-            return response[1]
-
-        _, module_name, error_name, message, child_traceback = response
-
-        if (
-            module_name == NonRetryableError.__module__
-            and error_name == "NonRetryableError"
-        ):
-            raise NonRetryableError(message)
-
-        raise RuntimeError(
-            f"{error_name}: {message}\n{child_traceback}"
-        )
-
-    finally:
-        receive_conn.close()
-
-        try:
-            send_conn.close()
-        except OSError:
-            pass
-
-        if process.pid is not None and process.is_alive():
-            process.terminate()
-            process.join(timeout=2)
-
-            if process.is_alive():
-                process.kill()
-                process.join()
-
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TaskTimeout(f"timeout apres {seconds:g}s")
+    if "e" in box:
+        raise box["e"]
+    return box.get("r")
 
 
 class Engine:
@@ -224,6 +130,7 @@ class Engine:
         only=[...] : execute uniquement ces taches (equivalent de `airflow tasks test`)."""
         dag.validate()
         st, params = self.store, dict(params or {})
+        safe_params = redact_sensitive_data(params)
         key = logical_key or time.strftime("%Y%m%dT%H%M%S")
         run_id = f"{dag.dag_id}__{key}"
         prev = st.get_run(run_id)
@@ -245,10 +152,14 @@ class Engine:
                 states[tid] = "success"            # reprise : resultat conserve
                 self._event("INFO", "deja 'success' -> reutilisee (reprise)", run_id, tid)
         if not only:
-            st.upsert_run(run_id=run_id, dag_id=dag.dag_id, logical_key=key, params=str(params), state="running",
+            st.upsert_run(run_id=run_id, dag_id=dag.dag_id, logical_key=key, params=str(safe_params), state="running",
                           triggered_by=trigger, attempts=((prev or {}).get("attempts") or 0) + 1, started_at=now())
-        self._event("INFO", f"run demarre (declencheur={trigger}, force={force}, parametres={params})", run_id)
 
+        self._event(
+            "INFO",
+            f"run demarre (declencheur={trigger}, force={force}, parametres={safe_params})",
+            run_id
+        )
         out: queue.Queue = queue.Queue()
         running: set[str] = set()
         while True:
@@ -280,7 +191,7 @@ class Engine:
         final = "success" if all(s == "success" for s in states.values()) else "failed"
         if not only:
             bad = [t for t, s in states.items() if s != "success"]
-            st.upsert_run(run_id=run_id, dag_id=dag.dag_id, logical_key=key, params=str(params), state=final, triggered_by=trigger,
+            st.upsert_run(run_id=run_id, dag_id=dag.dag_id, logical_key=key, params=str(safe_params), state=final, triggered_by=trigger,
                           attempts=(st.get_run(run_id) or {}).get("attempts"), started_at=(st.get_run(run_id) or {}).get("started_at"),
                           finished_at=now())
             self._event("INFO" if final == "success" else "ERROR",
