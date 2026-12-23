@@ -9,3 +9,4 @@ data/logs/*
 !data/**/.gitkeep
 .pytest_cache/
 shopflow.db
+trivy-scan/
