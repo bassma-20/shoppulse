@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import calendar
 import importlib
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Callable
@@ -56,27 +57,75 @@ class TaskRef:
 class DAG:
     def __init__(self, dag_id: str, *, schedule: str | None = None, partition: str = "none", description: str = "",
                  max_parallel: int = 4, max_active_runs: int = 1, tags: tuple = ()):
+        
+        if not isinstance(dag_id, str) or not dag_id.strip():
+            raise ValueError("dag_id doit etre une chaine non vide")
+
         if partition not in ("none", "day", "month"):
             raise ValueError("partition doit valoir 'none', 'day' ou 'month'")
+
+        # Validation des parametres du DAG
+        if not isinstance(max_parallel, int) or isinstance(max_parallel, bool) or max_parallel < 1:
+            raise ValueError("max_parallel doit etre un entier superieur ou egal a 1")
+
+        if not isinstance(max_active_runs, int) or isinstance(max_active_runs, bool) or max_active_runs < 1:
+            raise ValueError("max_active_runs doit etre un entier superieur ou egal a 1")
+
+        # Affectation des valeurs apres validation
         self.dag_id, self.schedule, self.partition = dag_id, schedule, partition
         self.description, self.max_parallel, self.max_active_runs, self.tags = description, max_parallel, max_active_runs, tags
         self.tasks: dict[str, TaskDef] = {}
+
         _REGISTRY[dag_id] = self
+
 
     # ---- construction
     def task(self, task_id=None, fn=None, *, retries: int = 0, retry_delay: float = 1.0, retry_backoff: float = 2.0,
              timeout: float | None = None):
         """Utilisable en decorateur (@dag.task(retries=2)) ou directement (dag.task('id', fn=f))."""
+
+        # Validation des parametres de la tache
+
+        if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0:
+            raise ValueError("retries doit etre un entier positif ou nul")
+
+        if (not isinstance(retry_delay, (int, float))
+                or isinstance(retry_delay, bool)
+                or not math.isfinite(retry_delay)
+                or retry_delay < 0):
+            raise ValueError("retry_delay doit etre un nombre positif ou nul")
+
+        if (not isinstance(retry_backoff, (int, float))
+                or isinstance(retry_backoff, bool)
+                or not math.isfinite(retry_backoff)
+                or retry_backoff < 1):
+            raise ValueError("retry_backoff doit etre un nombre superieur ou egal a 1")
+
+        if timeout is not None and (
+                not isinstance(timeout, (int, float))
+                or isinstance(timeout, bool)
+                or not math.isfinite(timeout)
+                or timeout <= 0):
+            raise ValueError("timeout doit etre un nombre strictement positif")
+
         if callable(task_id):
             fn, task_id = task_id, None
 
         def register(f):
-            tid = task_id or f.__name__
+            if not callable(f):
+                raise ValueError("La tache doit etre une fonction appelable")
+
+            tid = task_id if task_id is not None else f.__name__
+
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError("task_id doit etre une chaine non vide")
+
             if tid in self.tasks:
                 raise ValueError(f"tache '{tid}' deja definie dans {self.dag_id}")
+
             self.tasks[tid] = TaskDef(tid, f, retries, retry_delay, retry_backoff, timeout)
             return TaskRef(self, tid)
-        return register(fn) if fn else register
+    return register(fn) if fn else register
 
     def set_dependency(self, up: str, down: str) -> None:
         if up not in self.tasks or down not in self.tasks:

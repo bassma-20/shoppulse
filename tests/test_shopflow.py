@@ -142,3 +142,59 @@ def test_backfill_partitions_skip_done(eng):
     assert [r["window"] for r in first] == [("2017-01-15", "2017-01-31"), ("2017-02-01", "2017-02-28"), ("2017-03-01", "2017-03-10")]
     assert all(r["state"] == "success" for r in first)
     assert all(r["state"] == "skipped" for r in backfill(eng, d, "2017-01-15", "2017-03-10"))
+from shopflow.engine import redact_sensitive_data
+
+
+def test_redact_sensitive_data():
+    params = {
+        "username": "admin",
+        "password": "mypassword",
+        "api_token": "secret123",
+        "config": {
+            "client_secret": "abc123"
+        }
+    }
+
+    safe = redact_sensitive_data(params)
+
+    assert safe["username"] == "admin"
+    assert safe["password"] == "***MASKED***"
+    assert safe["api_token"] == "***MASKED***"
+    assert safe["config"]["client_secret"] == "***MASKED***"
+
+    # Les paramètres originaux ne doivent pas être modifiés.
+    assert params["password"] == "mypassword"
+def test_original_params_preserved_for_task(eng):
+    received = {}
+
+    def check_params(c):
+        received.update(c.params)
+
+    d = DAG("t_secrets_execution")
+    d.task("check", fn=check_params)
+
+    params = {"password": "mypassword", "username": "admin"}
+
+    r = eng.run(d, logical_key="k", params=params)
+
+    assert r["state"] == "success"
+    assert received["password"] == "mypassword"
+    assert received["username"] == "admin"
+def test_secrets_are_masked_in_database(eng):
+    d = DAG("t_secrets_db")
+    d.task("check", fn=lambda c: None)
+
+    params = {
+        "username": "admin",
+        "password": "mypassword",
+        "api_token": "secret123"
+    }
+
+    eng.run(d, logical_key="k", params=params)
+
+    run = eng.store.get_run("t_secrets_db__k")
+
+    assert run is not None
+    assert "mypassword" not in run["params"]
+    assert "secret123" not in run["params"]
+    assert "***MASKED***" in run["params"]
